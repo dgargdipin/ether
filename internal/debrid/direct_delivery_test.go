@@ -8,6 +8,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // TestHTTPSourceDirectURL covers the source-layer half of direct delivery
@@ -245,5 +246,125 @@ func TestAdoptReplacesDebridgeRedirectableFlag(t *testing.T) {
 	})
 	if link, ok := (&httpSource{f: f}).DirectURL(); ok {
 		t.Fatalf("DirectURL() = %+v after adopting non-redirectable payload, want false", link)
+	}
+}
+
+func TestHTTPSourceDirectPlayURL(t *testing.T) {
+	const (
+		host       = "nexus-001.wnam.tb-cdn.io"
+		providerID = "torbox-0"
+	)
+	db := store.OpenTest(t)
+	account := config.DebridProvider{ID: providerID, Kind: config.DebridTorBox, Enabled: true, APIKey: responseCanary}
+	cfg := config.Debrid{CachedOnly: true, Providers: []config.DebridProvider{account}}
+	svc := NewService(cfg, Options{DB: db, ProviderLinkKey: []byte("synthetic direct-play key")})
+	t.Cleanup(svc.Close)
+	eng := NewEngine(svc, EngineOptions{Inner: &fakeInner{}, Cache: newMemCache(), HedgeDelay: 0, BlockSize: testBlock, Logger: svc.log})
+	t.Cleanup(func() { eng.Close() })
+
+	fresh := time.Now().Add(time.Hour)
+	stripped := "https://" + host + "/file?z=b%2Bz&token=&order=a"
+	restored := "https://" + host + "/file?z=b%2Bz&token=" + url.QueryEscape(responseCanary) + "&order=a"
+	proven := Payload{
+		Kind:            config.DebridTorBox,
+		Provider:        providerID,
+		URL:             stripped,
+		TorBoxTokenHost: host,
+		Expires:         fresh,
+	}
+	svc.attestProviderLink(newTorBox(responseCanary, ProviderOptions{}), &proven)
+	if !svc.hasProviderLinkProof(proven) {
+		t.Fatal("failed to attest synthetic TorBox token payload")
+	}
+
+	cases := []struct {
+		name    string
+		pl      Payload
+		wantOK  bool
+		wantURL string
+		wantRed bool
+	}{
+		{
+			name:    "TorBox non-token URL stays server-relayed on DirectURL and allowed on DirectPlayURL",
+			pl:      Payload{Kind: config.DebridTorBox, Provider: providerID, URL: "https://" + host + "/plain.mkv?sig=1", Expires: fresh},
+			wantOK:  true,
+			wantURL: "https://" + host + "/plain.mkv?sig=1",
+		},
+		{
+			name:    "TorBox proven token URL restores credential in memory only",
+			pl:      proven,
+			wantOK:  true,
+			wantURL: restored,
+		},
+		{
+			name: "TorBox token URL without proof refused",
+			pl: Payload{
+				Kind:            config.DebridTorBox,
+				Provider:        providerID,
+				URL:             stripped,
+				TorBoxTokenHost: host,
+				Expires:         fresh,
+			},
+		},
+		{
+			name: "TorBox token URL without recorded host refused",
+			pl: Payload{
+				Kind:              config.DebridTorBox,
+				Provider:          providerID,
+				URL:               stripped,
+				ProviderLinkProof: proven.ProviderLinkProof,
+				Expires:           fresh,
+			},
+		},
+		{
+			name: "TorBox replay edge refused",
+			pl: func() Payload {
+				p := proven
+				p.OnReplayEdge = true
+				return p
+			}(),
+		},
+		{
+			name: "TorBox expired URL refused",
+			pl: func() Payload {
+				p := proven
+				p.Expires = time.Now().Add(-time.Minute)
+				return p
+			}(),
+		},
+		{
+			name: "non-redirectable Debridge refused",
+			pl:   Payload{Kind: config.DebridDebridge, Provider: "debridge-0", URL: "https://cdn.example/m.mkv?sig=1", Expires: fresh},
+		},
+		{
+			name:    "redirectable Debridge delegated to DirectURL",
+			pl:      Payload{Kind: config.DebridDebridge, Provider: "debridge-0", Redirectable: true, URL: "https://cdn.example/m.mkv?sig=1", Expires: fresh},
+			wantOK:  true,
+			wantURL: "https://cdn.example/m.mkv?sig=1",
+			wantRed: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &remoteFile{e: eng, pl: tc.pl, expiredGen: -1}
+			src := &httpSource{f: f}
+			if _, ok := src.DirectURL(); ok != tc.wantRed {
+				t.Fatalf("DirectURL() ok = %v, want %v", ok, tc.wantRed)
+			}
+			got, ok := src.DirectPlayURL()
+			if ok != tc.wantOK {
+				t.Fatalf("DirectPlayURL() ok = %v, want %v", ok, tc.wantOK)
+			}
+			if !ok {
+				return
+			}
+			if got.URL != tc.wantURL {
+				t.Fatalf("DirectPlayURL().URL mismatch")
+			}
+			if f.pl.URL != tc.pl.URL {
+				t.Fatal("DirectPlayURL() mutated stored payload URL")
+			}
+		})
 	}
 }

@@ -68,3 +68,12 @@ type DirectPlaySourceBinding struct {
 type DirectPlayBindingProvider interface {
 	DirectPlayBinding() (DirectPlaySourceBinding, bool)
 }
+
+// DirectPlayURLSource is implemented by a MediaSource that can supply a direct
+// HTTPS link strictly for an owner-only sessionless direct-play grant. Unlike
+// DirectURLSource, implementations may restore a verified provider credential
+// in memory solely for the authenticated owner response without persisting it
+// or exposing it to relays, logs, redirects, or delegated viewers.
+type DirectPlayURLSource interface {
+	DirectPlayURL() (DirectSourceLink, bool)
+}

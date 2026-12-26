@@ -84,6 +84,13 @@ func (s *sharedSource) DirectURL() (core.DirectSourceLink, bool) {
 	return core.DirectSourceLink{}, false
 }
 
+func (s *sharedSource) DirectPlayURL() (core.DirectSourceLink, bool) {
+	if source, ok := s.inner.(core.DirectPlayURLSource); ok {
+		return source.DirectPlayURL()
+	}
+	return core.DirectSourceLink{}, false
+}
+
 func (s *sharedSource) DirectPlayBinding() (core.DirectPlaySourceBinding, bool) {
 	if source, ok := s.inner.(core.DirectPlayBindingProvider); ok {
 		return source.DirectPlayBinding()

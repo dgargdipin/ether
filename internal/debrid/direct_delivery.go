@@ -55,6 +55,51 @@ func (s *httpSource) DirectURL() (core.DirectSourceLink, bool) {
 		Expires: p.Expires, Addon: p.IsDirect(), CachedHead: cached}, true
 }
 
+// DirectPlayURL implements core.DirectPlayURLSource for owner-only sessionless
+// direct-play grants. General redirect delivery keeps TorBox on the server via
+// DirectURL, while authenticated owner grants may receive the verified HTTPS
+// media URL directly (restoring an attested TorBox token slot in memory only).
+func (s *httpSource) DirectPlayURL() (core.DirectSourceLink, bool) {
+	if s == nil || s.f == nil {
+		return core.DirectSourceLink{}, false
+	}
+	if link, ok := s.DirectURL(); ok {
+		return link, true
+	}
+	f := s.f
+	f.mu.Lock()
+	p, unavailable := f.pl, f.closed || f.expiredGen == f.gen
+	f.mu.Unlock()
+	if unavailable || p.Kind != config.DebridTorBox || p.Provider == "" || p.OnReplayEdge || p.Zip != nil || !f.e.svc.fresh(p) {
+		return core.DirectSourceLink{}, false
+	}
+	if p.directUnresolved || p.DirectRedirectUnsafe || !f.e.svc.safeProviderPayloadLinks(p) {
+		return core.DirectSourceLink{}, false
+	}
+	raw := p.URL
+	if torBoxTokenPayload(p) {
+		if p.TorBoxTokenHost == "" || !torBoxRelayEdge(p.TorBoxTokenHost, raw) {
+			return core.DirectSourceLink{}, false
+		}
+		key := f.e.svc.torBoxTokenAccount(p)
+		if key == "" || !f.e.svc.verifyProviderLink(p, key) {
+			return core.DirectSourceLink{}, false
+		}
+		restored, ok := torBoxTokenSlot(raw, "", key)
+		if !ok {
+			return core.DirectSourceLink{}, false
+		}
+		raw = restored
+	}
+	dest, err := url.Parse(raw)
+	if err != nil || dest.Scheme != "https" || dest.Host == "" || dest.User != nil {
+		return core.DirectSourceLink{}, false
+	}
+	cached := f.nblocks > 0 && f.present(0)
+	return core.DirectSourceLink{URL: raw, Provider: payloadOrigin(p), Edge: dest.Hostname(),
+		Expires: p.Expires, Addon: false, CachedHead: cached}, true
+}
+
 // DirectPlayBinding implements core.DirectPlayBindingProvider. It reports a
 // canonical immutable object/member binding only when the payload is bound to
 // a torrent infohash and an exact provider-issued file mapping. The opaque

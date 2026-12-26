@@ -179,11 +179,17 @@ func (m *Manager) openDirectPlayResolution(ctx context.Context, req core.DirectP
 	}
 	defer src.Close()
 
-	direct, ok := src.(core.DirectURLSource)
-	if !ok {
+	var (
+		link core.DirectSourceLink
+		ok   bool
+	)
+	if ownerDirect, hasOwner := src.(core.DirectPlayURLSource); hasOwner {
+		link, ok = ownerDirect.DirectPlayURL()
+	} else if direct, hasDirect := src.(core.DirectURLSource); hasDirect {
+		link, ok = direct.DirectURL()
+	} else {
 		return core.DirectPlaySourceResult{}, core.ErrDirectPlayDirectOriginalUnavailable
 	}
-	link, ok := direct.DirectURL()
 	if !ok || strings.TrimSpace(link.URL) == "" {
 		return core.DirectPlaySourceResult{}, core.ErrDirectPlayDirectOriginalUnavailable
 	}
