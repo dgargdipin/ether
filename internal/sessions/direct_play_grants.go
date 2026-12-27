@@ -681,6 +681,45 @@ func (b *Broker) probeDirectPlayOrigin(ctx context.Context, mediaURL, ifMatch st
 	return directPlayOriginObservation{StrongETag: etag, ByteLength: total, ContentEncoding: encoding}, nil
 }
 
+func (b *Broker) qualifyDirectPlayWithAlternates(ctx context.Context, primaryURL string, alternates []string, expected directPlayOriginExpectation, renewal bool) (directPlayOriginObservation, string, error) {
+	observed, primaryErr := b.qualifyDirectPlayOrigin(ctx, primaryURL, expected, renewal)
+	if primaryErr == nil {
+		return observed, primaryURL, nil
+	}
+	if len(alternates) == 0 {
+		return directPlayOriginObservation{}, "", primaryErr
+	}
+	var dpErr *frontend.DirectPlayError
+	if !errors.As(primaryErr, &dpErr) || (dpErr.Reason != frontend.DirectPlayReasonStrongETagRequired &&
+		dpErr.Reason != frontend.DirectPlayReasonProviderUnavailable) {
+		return directPlayOriginObservation{}, "", primaryErr
+	}
+	fromHost := ""
+	if u, perr := url.Parse(primaryURL); perr == nil {
+		fromHost = u.Hostname()
+	}
+	for _, alt := range alternates {
+		if ctx.Err() != nil {
+			break
+		}
+		obs, aerr := b.qualifyDirectPlayOrigin(ctx, alt, expected, renewal)
+		if aerr == nil {
+			if b.deps.Logger != nil {
+				toHost := ""
+				if u, perr := url.Parse(alt); perr == nil {
+					toHost = u.Hostname()
+				}
+				b.deps.Logger.Info("direct-play alternate edge succeeded",
+					"from_host", fromHost,
+					"to_host", toHost,
+					"reason_recovered", dpErr.Reason)
+			}
+			return obs, alt, nil
+		}
+	}
+	return directPlayOriginObservation{}, "", primaryErr
+}
+
 func (b *Broker) qualifyDirectPlayOrigin(ctx context.Context, mediaURL string, expected directPlayOriginExpectation, renewal bool) (directPlayOriginObservation, error) {
 	if mediaURL == "" {
 		return directPlayOriginObservation{}, directPlayErr(frontend.DirectPlayReasonDirectOriginalUnavailable)
@@ -879,7 +918,7 @@ func (b *Broker) IssueDirectPlayGrant(ctx context.Context, req frontend.DirectPl
 		expected.StrongETag = existing.StrongETag
 		expected.Locked = true
 	}
-	observed, err := b.qualifyDirectPlayOrigin(ctx, result.MediaURL, expected, false)
+	observed, chosenURL, err := b.qualifyDirectPlayWithAlternates(ctx, result.MediaURL, result.AlternateURLs, expected, false)
 	if err != nil {
 		if b.deps.Logger != nil {
 			b.deps.Logger.Warn("direct-play origin qualify failed",
@@ -889,10 +928,12 @@ func (b *Broker) IssueDirectPlayGrant(ctx context.Context, req frontend.DirectPl
 				"expected_len", expected.ByteLength,
 				"locked", expected.Locked,
 				"has_expected_etag", expected.StrongETag != "",
+				"alternates_tried", len(result.AlternateURLs),
 				"err", err)
 		}
 		return frontend.DirectPlayGrant{}, err
 	}
+	result.MediaURL = chosenURL
 	now := b.directPlayNow()
 	var binding *directPlayBindingRecord
 	if existing != nil {
@@ -1082,7 +1123,7 @@ func (b *Broker) RenewDirectPlayGrant(ctx context.Context, req frontend.DirectPl
 	if result.ContentEncoding != "" && !strings.EqualFold(result.ContentEncoding, frontend.DirectPlayContentEncoding) {
 		return frontend.DirectPlayGrant{}, directPlayErr(frontend.DirectPlayReasonIdentityEncodingRequired)
 	}
-	observed, err := b.qualifyDirectPlayOrigin(ctx, result.MediaURL, directPlayOriginExpectation{
+	observed, chosenURL, err := b.qualifyDirectPlayWithAlternates(ctx, result.MediaURL, result.AlternateURLs, directPlayOriginExpectation{
 		ByteLength:      binding.ByteLength,
 		StrongETag:      binding.StrongETag,
 		ContentEncoding: frontend.DirectPlayContentEncoding,
@@ -1091,6 +1132,7 @@ func (b *Broker) RenewDirectPlayGrant(ctx context.Context, req frontend.DirectPl
 	if err != nil {
 		return frontend.DirectPlayGrant{}, err
 	}
+	result.MediaURL = chosenURL
 	if observed.StrongETag != binding.StrongETag {
 		return frontend.DirectPlayGrant{}, directPlayErr(frontend.DirectPlayReasonValidatorChanged)
 	}

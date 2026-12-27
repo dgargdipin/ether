@@ -211,6 +211,10 @@ func (m *Manager) openDirectPlayResolution(ctx context.Context, req core.DirectP
 	if err != nil {
 		return core.DirectPlaySourceResult{}, core.ErrDirectPlayImmutableBindingUnavailable
 	}
+	var alternates []string
+	if altProvider, hasAlt := src.(core.DirectPlayAlternateURLsProvider); hasAlt {
+		alternates = altProvider.DirectPlayAlternateURLs(ctx, link.Edge, 4)
+	}
 	release := res.Release
 	return core.DirectPlaySourceResult{
 		ReleaseID:            release.ID,
@@ -221,6 +225,7 @@ func (m *Manager) openDirectPlayResolution(ctx context.Context, req core.DirectP
 		ContentEncoding:      "identity",
 		MediaURL:             link.URL,
 		MediaExpiresAt:       link.Expires,
+		AlternateURLs:        alternates,
 	}, nil
 }
 

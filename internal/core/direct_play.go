@@ -47,6 +47,7 @@ type DirectPlaySourceResult struct {
 	ContentEncoding      string
 	MediaURL             string
 	MediaExpiresAt       time.Time
+	AlternateURLs        []string
 }
 
 // DirectPlaySourceResolver resolves a direct-file grant source without
@@ -76,4 +77,11 @@ type DirectPlayBindingProvider interface {
 // or exposing it to relays, logs, redirects, or delegated viewers.
 type DirectPlayURLSource interface {
 	DirectPlayURL() (DirectSourceLink, bool)
+}
+
+// DirectPlayAlternateURLsProvider optionally supplies additional trusted
+// CDN edge URLs for the same immutable object/file (in memory only) so grant
+// qualification can fall back when the primary edge strips strong ETags.
+type DirectPlayAlternateURLsProvider interface {
+	DirectPlayAlternateURLs(ctx context.Context, excludeHost string, limit int) []string
 }

@@ -837,3 +837,61 @@ func TestDirectPlayGrantExplicitStatelessVersionHandle(t *testing.T) {
 		t.Fatalf("grant=%+v req=%+v", grant, gotReq)
 	}
 }
+
+func TestDirectPlayGrantAlternateEdgeRecoversMissingETag(t *testing.T) {
+	body := []byte("0123456789abcdef")
+	const etag = `"6ae8f5f7-80ad093d2"`
+	// Primary edge returns 206 with no ETag (mirrors Cloudflare tb-cdn.earth).
+	primary := newGrantTestOrigin(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", len(body)))
+		w.Header().Set("Content-Length", "1")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(body[:1])
+	})
+	// Alternate edge serves the same file with a real strong ETag.
+	alt := newGrantTestOrigin(t, standardGrantTailHandler(body, etag))
+	client := &http.Client{Transport: http.RoundTripper(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(req.URL.String(), alt.server.URL+"/") {
+			return alt.client.Do(req)
+		}
+		return primary.client.Do(req)
+	}))}
+	validator := func(_ context.Context, raw string) error {
+		if strings.HasPrefix(raw, primary.server.URL+"/") || strings.HasPrefix(raw, alt.server.URL+"/") {
+			return nil
+		}
+		return errors.New("untrusted")
+	}
+	env := newGrantTestEnv(t, primary, func(_ context.Context, _ core.DirectPlaySourceRequest) (core.DirectPlaySourceResult, error) {
+		return core.DirectPlaySourceResult{
+			ReleaseID:            "rel-rocky",
+			EditionRecord:        "ed-rocky",
+			RepresentationRecord: "rep-rocky",
+			ByteLength:           int64(len(body)),
+			ContentEncoding:      "identity",
+			MediaURL:             primary.server.URL + "/dld/rocky.mkv",
+			AlternateURLs:        []string{alt.server.URL + "/dld/rocky.mkv"},
+		}, nil
+	}, func(deps *BrokerDeps) {
+		deps.DirectPlayHTTPClient = client
+		deps.DirectPlayOriginValidator = validator
+	})
+	grant, err := env.broker.IssueDirectPlayGrant(context.Background(), frontend.DirectPlayGrantRequest{
+		Viewer:    env.viewer,
+		Device:    env.device,
+		Protocol:  "silo",
+		Selection: frontend.DirectPlayGrantSelectionAuto,
+		Item:      core.RatingKey(1000000000001366),
+		ItemID:    "1000000000001366",
+	})
+	if err != nil {
+		t.Fatalf("IssueDirectPlayGrant should recover via alternate edge: %v", err)
+	}
+	if grant.StrongETag != etag || grant.MediaURL != alt.server.URL+"/dld/rocky.mkv" {
+		t.Fatalf("unexpected grant: etag=%q url=%q", grant.StrongETag, grant.MediaURL)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

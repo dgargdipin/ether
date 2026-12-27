@@ -91,6 +91,13 @@ func (s *sharedSource) DirectPlayURL() (core.DirectSourceLink, bool) {
 	return core.DirectSourceLink{}, false
 }
 
+func (s *sharedSource) DirectPlayAlternateURLs(ctx context.Context, excludeHost string, limit int) []string {
+	if source, ok := s.inner.(core.DirectPlayAlternateURLsProvider); ok {
+		return source.DirectPlayAlternateURLs(ctx, excludeHost, limit)
+	}
+	return nil
+}
+
 func (s *sharedSource) DirectPlayBinding() (core.DirectPlaySourceBinding, bool) {
 	if source, ok := s.inner.(core.DirectPlayBindingProvider); ok {
 		return source.DirectPlayBinding()

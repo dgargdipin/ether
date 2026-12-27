@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"context"
 	"net/url"
 	"strconv"
 	"strings"
@@ -98,6 +99,83 @@ func (s *httpSource) DirectPlayURL() (core.DirectSourceLink, bool) {
 	cached := f.nblocks > 0 && f.present(0)
 	return core.DirectSourceLink{URL: raw, Provider: payloadOrigin(p), Edge: dest.Hostname(),
 		Expires: p.Expires, Addon: false, CachedHead: cached}, true
+}
+
+// DirectPlayAlternateURLs implements core.DirectPlayAlternateURLsProvider.
+// For TorBox token payloads, the same signed path/token stands on other edges
+// of the same provider account; returning non-Cloudflare edges first lets
+// strict direct-play grant qualification succeed when a Cloudflare proxy
+// (e.g. tb-cdn.earth) strips the ETag header. Never mutates stored payloads.
+func (s *httpSource) DirectPlayAlternateURLs(ctx context.Context, excludeHost string, limit int) []string {
+	if s == nil || s.f == nil || limit <= 0 {
+		return nil
+	}
+	f := s.f
+	f.mu.Lock()
+	p, unavailable := f.pl, f.closed || f.expiredGen == f.gen
+	f.mu.Unlock()
+	if unavailable || p.Kind != config.DebridTorBox || p.Provider == "" || p.OnReplayEdge || p.Zip != nil || !f.e.svc.fresh(p) {
+		return nil
+	}
+	if p.directUnresolved || p.DirectRedirectUnsafe || !f.e.svc.safeProviderPayloadLinks(p) || !torBoxTokenPayload(p) {
+		return nil
+	}
+	key := f.e.svc.torBoxTokenAccount(p)
+	if key == "" || !f.e.svc.verifyProviderLink(p, key) || p.TorBoxTokenHost == "" {
+		return nil
+	}
+	exclude := strings.ToLower(strings.TrimSpace(excludeHost))
+	var candidates []string
+	seen := map[string]bool{}
+	addHosts := func(hosts []string) {
+		for _, host := range hosts {
+			h := strings.ToLower(strings.TrimSpace(host))
+			if h == "" || h == exclude || seen[h] {
+				continue
+			}
+			if f.e.backoff.down(host) {
+				continue
+			}
+			seen[h] = true
+			candidates = append(candidates, host)
+		}
+	}
+	addHosts(f.e.recent.freshest(p.Provider, excludeHost, f.e.backoff.down, f.e.now()))
+	addHosts(f.e.svc.knownCDNHosts(ctx, p.Provider))
+	// Prefer direct (non-tb-cdn.earth) edges first since Cloudflare proxies
+	// routinely strip strong ETags on ranged responses.
+	var preferred, fallback []string
+	for _, host := range candidates {
+		if strings.HasSuffix(strings.ToLower(host), ".tb-cdn.earth") {
+			fallback = append(fallback, host)
+		} else {
+			preferred = append(preferred, host)
+		}
+	}
+	ordered := append(preferred, fallback...)
+	out := make([]string, 0, min(limit, len(ordered)))
+	for _, host := range ordered {
+		if len(out) >= limit {
+			break
+		}
+		u := withHost(p.URL, host)
+		if u == "" || u == p.URL || f.e.torBoxHostPaused(p.Provider, u) {
+			continue
+		}
+		if !torBoxRelayEdge(p.TorBoxTokenHost, u) {
+			continue
+		}
+		restored, ok := torBoxTokenSlot(u, "", key)
+		if !ok {
+			continue
+		}
+		dest, err := url.Parse(restored)
+		if err != nil || dest.Scheme != "https" || dest.Host == "" || dest.User != nil {
+			continue
+		}
+		out = append(out, restored)
+	}
+	return out
 }
 
 // DirectPlayBinding implements core.DirectPlayBindingProvider. It reports a
