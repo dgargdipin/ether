@@ -21,6 +21,23 @@ func TestRegistryVersionAndFallback(t *testing.T) {
 	}
 }
 
+func TestSiloWebOSProfileAndPolicy(t *testing.T) {
+	id := Identity{Product: "silo-webos-native", Platform: "webOS", DeviceName: "LG webOS"}
+	pol := Policy(id, nil)
+	if pol.ID != "silo-webos" || pol.Class != "tv" || pol.Family != "LG webOS" || !slices.Equal(pol.DolbyVisionProfiles, []int{5, 7, 8}) {
+		t.Fatalf("policy = %+v", pol)
+	}
+	play := Playback(id, nil)
+	if play.ID != "silo-webos" || play.Class != "tv" || !play.HDR10 || !play.DolbyVision || play.MaxHeight != 2160 {
+		t.Fatalf("playback = %+v", play)
+	}
+	for _, codec := range []string{"aac", "ac3", "eac3", "truehd", "dts", "dtshd"} {
+		if !slices.Contains(play.Audio, codec) {
+			t.Fatalf("playback audio %v missing %q", play.Audio, codec)
+		}
+	}
+}
+
 func TestAppOverridesAreScoped(t *testing.T) {
 	phone := Identity{Product: "  plex for android (mobile) ", Platform: "Android", Device: "Pixel"}
 	tv := Identity{Product: "Plex for Android (TV)", Platform: "Android", Device: "Android TV"}

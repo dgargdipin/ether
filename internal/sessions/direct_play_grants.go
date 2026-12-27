@@ -415,6 +415,9 @@ func (b *Broker) resolveDirectPlayOffer(ctx context.Context, scope frontend.Vers
 	}
 	if req.VersionHandle != "" {
 		if b.deps.DB == nil {
+			if b.deps.Logger != nil {
+				b.deps.Logger.Warn("direct-play offer not found", "stage", "no_db", "item", req.Item)
+			}
 			return "", nil, directPlayErr(frontend.DirectPlayReasonOfferNotFound)
 		}
 		h := b.versionHandles(req.Protocol)
@@ -423,9 +426,15 @@ func (b *Broker) resolveDirectPlayOffer(ctx context.Context, scope frontend.Vers
 			if errors.Is(err, context.DeadlineExceeded) {
 				return "", nil, directPlayErr(frontend.DirectPlayReasonResolutionTimeout)
 			}
+			if b.deps.Logger != nil {
+				b.deps.Logger.Warn("direct-play offer not found", "stage", "lookup_version_handle", "item", req.Item, "err", err)
+			}
 			return "", nil, directPlayErr(frontend.DirectPlayReasonOfferNotFound)
 		}
 		if item != req.Item {
+			if b.deps.Logger != nil {
+				b.deps.Logger.Warn("direct-play offer not found", "stage", "item_mismatch", "item", req.Item, "handle_item", item)
+			}
 			return "", nil, directPlayErr(frontend.DirectPlayReasonOfferNotFound)
 		}
 		// A logical Auto/placeholder slot presented as an explicit edition is

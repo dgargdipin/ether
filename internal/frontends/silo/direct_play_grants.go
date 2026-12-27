@@ -285,6 +285,9 @@ func (i *instance) issueDirectPlayGrant(w http.ResponseWriter, r *http.Request) 
 	req.Caps = clientCaps
 	if selection == frontend.DirectPlayGrantSelectionExpl && req.Pinned == nil {
 		if i.host.SourceOffers == nil {
+			if i.host.Log != nil {
+				i.host.Log.Warn("silo direct-play offer not found", "stage", "no_source_offers", "item", key)
+			}
 			directPlayProblem(w, frontend.DirectPlayReasonOfferNotFound)
 			return
 		}
@@ -299,11 +302,17 @@ func (i *instance) issueDirectPlayGrant(w http.ResponseWriter, r *http.Request) 
 			case errors.Is(err, frontend.ErrNotAvailable):
 				directPlayProblem(w, frontend.DirectPlayReasonDirectPlayUnavailable)
 			default:
+				if i.host.Log != nil {
+					i.host.Log.Warn("silo direct-play offer not found", "stage", "resolve_offer", "item", key, "file_id", b.FileID, "err", err)
+				}
 				directPlayProblem(w, frontend.DirectPlayReasonOfferNotFound)
 			}
 			return
 		}
 		if offer.Target.Item != key || (offer.Target.VersionHandle == "" && offer.Target.DetailSource == "") {
+			if i.host.Log != nil {
+				i.host.Log.Warn("silo direct-play offer not found", "stage", "target_mismatch", "item", key, "offer_item", offer.Target.Item)
+			}
 			directPlayProblem(w, frontend.DirectPlayReasonOfferNotFound)
 			return
 		}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type grantResolverPlayback struct {
@@ -748,5 +749,91 @@ func TestDirectPlayGrantOwnerAndScopeEnforcement(t *testing.T) {
 	env.mu.Unlock()
 	if _, err := env.renew(grant); directPlayReason(err) != frontend.DirectPlayReasonAuthRevoked {
 		t.Fatalf("revoked viewer renewal: %v", err)
+	}
+}
+
+func TestDirectPlayGrantExplicitStatelessVersionHandle(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	body := []byte("0123456789")
+	origin := newGrantTestOrigin(t, standardGrantTailHandler(body, `"etag-live"`))
+	const liveReleaseID = "1ac5f0cb3f6211e6616034bb82a664ee878cb2e2"
+	item := core.MovieKey(19995)
+
+	var gotReq core.DirectPlaySourceRequest
+	resolve := func(_ context.Context, req core.DirectPlaySourceRequest) (core.DirectPlaySourceResult, error) {
+		gotReq = req
+		if req.ReleaseID != liveReleaseID {
+			return core.DirectPlaySourceResult{}, core.ErrDirectPlayEditionUnavailable
+		}
+		return core.DirectPlaySourceResult{
+			ReleaseID:            liveReleaseID,
+			EditionRecord:        "edition-live",
+			RepresentationRecord: "rep-live",
+			ByteLength:           int64(len(body)),
+			ContentEncoding:      "identity",
+			MediaURL:             origin.server.URL + "/live.mkv",
+			MediaExpiresAt:       time.Date(2026, 12, 15, 21, 0, 0, 0, time.UTC),
+		}, nil
+	}
+	env := newGrantTestEnv(t, origin, resolve, func(deps *BrokerDeps) {
+		deps.DB = db
+		deps.VersionIDKey = testVersionKey
+		deps.Variants = func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error) {
+			return nil, nil
+		}
+		deps.LookupVersionRelease = func(k core.RatingKey, id string) (core.Release, bool) {
+			if k == item && id == liveReleaseID {
+				return core.Release{ID: liveReleaseID, Name: "Avatar.2009.REMUX-FraMeSToR", Protocol: core.ProtocolTorrent}, true
+			}
+			return core.Release{}, false
+		}
+	})
+
+	vh, err := NewVersionHandles(db, env.broker, "silo", testVersionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offers, err := NewSourceOffers(db, env.broker, "silo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := frontend.VersionScope{Viewer: env.viewer, Device: env.device, Protocol: "silo"}
+	handles, err := vh.(frontend.AvailableVersionHandleBatch).IssueAvailable(frontend.WithQuietIdentity(ctx), scope, item, []string{liveReleaseID})
+	if err != nil {
+		t.Fatalf("IssueAvailable: %v", err)
+	}
+	handle := handles[liveReleaseID]
+	if !strings.HasPrefix(handle, versionTokenPrefix) {
+		t.Fatalf("expected stateless v3 handle, got %q", handle)
+	}
+	issued, err := offers.IssueBatch(frontend.WithLegacySourceOffers(ctx), scope, []frontend.SourceOfferTarget{{
+		Item:           item,
+		VersionHandle:  handle,
+		EstimatedAudio: "en",
+	}})
+	if err != nil || len(issued) != 1 {
+		t.Fatalf("IssueBatch legacy offer: %+v %v", issued, err)
+	}
+	resolved, err := offers.Resolve(ctx, scope, issued[0].ID)
+	if err != nil {
+		t.Fatalf("SourceOffers.Resolve(%q): %v", issued[0].ID, err)
+	}
+	grant, err := env.broker.IssueDirectPlayGrant(ctx, frontend.DirectPlayGrantRequest{
+		Viewer:        env.viewer,
+		Device:        env.device,
+		Protocol:      "silo",
+		Selection:     frontend.DirectPlayGrantSelectionExpl,
+		Item:          item,
+		ItemID:        "000000000000000100038d7ea4c6ce1b",
+		FileID:        issued[0].ID,
+		VersionHandle: resolved.Target.VersionHandle,
+		ListedRelease: resolved.Target.ListedRelease,
+	})
+	if err != nil {
+		t.Fatalf("IssueDirectPlayGrant explicit stateless handle: %v", err)
+	}
+	if grant.Selection != frontend.DirectPlayGrantSelectionExpl || gotReq.ReleaseID != liveReleaseID || gotReq.Release == nil {
+		t.Fatalf("grant=%+v req=%+v", grant, gotReq)
 	}
 }
