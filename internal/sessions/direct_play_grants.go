@@ -417,7 +417,7 @@ func (b *Broker) resolveDirectPlayOffer(ctx context.Context, scope frontend.Vers
 		if b.deps.DB == nil {
 			return "", nil, directPlayErr(frontend.DirectPlayReasonOfferNotFound)
 		}
-		h := &versionHandles{db: b.deps.DB, broker: b, protocol: req.Protocol}
+		h := b.versionHandles(req.Protocol)
 		item, stored, err := h.lookupRow(ctx, scope, req.VersionHandle)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {

@@ -317,6 +317,15 @@
     },
     {
       "protocol": "silo",
+      "name": "Silo for LG webOS",
+      "products": ["Silo for LG webOS", "silo-webos-native", "silo-webos"],
+      "identity": {"product": "silo-webos-native", "platform": "webOS", "device": "LG webOS"},
+      "devices": ["LG webOS"],
+      "directPlay": "reported",
+      "certification": "pending"
+    },
+    {
+      "protocol": "silo",
       "name": "Silo Android",
       "identity": {"product": "Silo Android", "platform": "Android"},
       "devices": ["Android", "Android TV"],
@@ -866,6 +875,15 @@
       "match": {"field": "identity", "op": "contains", "value": "roku"}
     },
     {
+      "id": "silo-webos",
+      "role": "policy",
+      "class": "tv",
+      "family": "LG webOS",
+      "preset": "image",
+      "dolbyVisionProfiles": [5, 7, 8],
+      "match": {"field": "product", "op": "contains", "value": "silo-webos"}
+    },
+    {
       "id": "webos",
       "role": "policy",
       "class": "tv",
@@ -1230,6 +1248,20 @@
       "preset": "htpc",
       "video": ["h264", "hevc", "vp9", "mpeg2video", "vc1", "mpeg4"],
       "match": {"field": "product", "op": "contains", "value": "infuse"}
+    },
+    {
+      "id": "silo-webos",
+      "role": "playback",
+      "class": "tv",
+      "family": "LG webOS",
+      "preset": "htpc",
+      "video": ["h264", "hevc", "vp9", "av1"],
+      "audio": ["aac", "ac3", "eac3", "truehd", "dts", "dtshd", "mp3", "flac", "opus", "pcm"],
+      "containers": ["mp4", "mkv", "mov", "mpegts"],
+      "maxHeight": 2160,
+      "hdr10": true,
+      "dolbyVision": true,
+      "match": {"field": "product", "op": "contains", "value": "silo-webos"}
     },
     {
       "id": "smart-tv",
