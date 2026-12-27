@@ -640,6 +640,19 @@ func (b *Broker) probeDirectPlayOrigin(ctx context.Context, mediaURL, ifMatch st
 	}
 	etag, ok := parseDirectPlayStrongETag(resp.Header.Values("ETag"))
 	if !ok {
+		if b.deps.Logger != nil {
+			b.deps.Logger.Warn("direct-play origin rejected strong etag",
+				"host", u.Hostname(),
+				"status", resp.StatusCode,
+				"etag_count", len(resp.Header.Values("ETag")),
+				"etag", strings.Join(resp.Header.Values("ETag"), ","),
+				"content_encoding", resp.Header.Get("Content-Encoding"),
+				"content_range", resp.Header.Get("Content-Range"),
+				"content_length", resp.Header.Get("Content-Length"),
+				"server", resp.Header.Get("Server"),
+				"cf_ray", resp.Header.Get("CF-Ray"),
+				"if_match_set", ifMatch != "")
+		}
 		return zero, directPlayErr(frontend.DirectPlayReasonStrongETagRequired)
 	}
 	total, exact, unknown := parseDirectPlayContentRange(resp.Header.Get("Content-Range"))
@@ -808,7 +821,17 @@ func (b *Broker) IssueDirectPlayGrant(ctx context.Context, req frontend.DirectPl
 	}
 	result, err := playback.ResolveDirectPlaySource(ctx, sourceReq)
 	if err != nil {
-		return frontend.DirectPlayGrant{}, mapDirectPlaySourceError(err, false)
+		mapped := mapDirectPlaySourceError(err, false)
+		if b.deps.Logger != nil {
+			b.deps.Logger.Warn("direct-play source resolve failed",
+				"item", req.Item,
+				"selection", selection,
+				"release_id", sourceReq.ReleaseID,
+				"pinned", req.Pinned != nil,
+				"mapped_err", mapped,
+				"err", err)
+		}
+		return frontend.DirectPlayGrant{}, mapped
 	}
 	if result.EditionRecord == "" || result.RepresentationRecord == "" {
 		return frontend.DirectPlayGrant{}, directPlayErr(frontend.DirectPlayReasonImmutableBinding)
@@ -858,6 +881,16 @@ func (b *Broker) IssueDirectPlayGrant(ctx context.Context, req frontend.DirectPl
 	}
 	observed, err := b.qualifyDirectPlayOrigin(ctx, result.MediaURL, expected, false)
 	if err != nil {
+		if b.deps.Logger != nil {
+			b.deps.Logger.Warn("direct-play origin qualify failed",
+				"item", req.Item,
+				"selection", selection,
+				"release_id", result.ReleaseID,
+				"expected_len", expected.ByteLength,
+				"locked", expected.Locked,
+				"has_expected_etag", expected.StrongETag != "",
+				"err", err)
+		}
 		return frontend.DirectPlayGrant{}, err
 	}
 	now := b.directPlayNow()

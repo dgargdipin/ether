@@ -328,7 +328,16 @@ func (i *instance) issueDirectPlayGrant(w http.ResponseWriter, r *http.Request) 
 	}
 	grant, err := svc.IssueDirectPlayGrant(r.Context(), req)
 	if err != nil {
-		directPlayProblem(w, directPlayReasonFromError(err))
+		reason := directPlayReasonFromError(err)
+		if i.host.Log != nil {
+			i.host.Log.Warn("silo direct-play grant failed",
+				"item", key,
+				"selection", selection,
+				"pinned", req.Pinned != nil,
+				"has_file_id", b.FileID != "",
+				"reason", reason)
+		}
+		directPlayProblem(w, reason)
 		return
 	}
 	replyDirectPlayGrant(w, http.StatusCreated, grant)
