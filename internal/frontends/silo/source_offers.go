@@ -67,14 +67,19 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 			return nil, nil, err
 		}
 	}
-	if overrides, ok := i.host.Editions.(interface {
-		SourceOverrideID(frontend.ResolveRequest) string
-	}); ok &&
-		overrides.SourceOverrideID(frontend.ResolveRequest{Title: &detail.Title, User: scope.Viewer, Client: scope.Caps}) != "" {
-		// Silo sends a file ID even for Auto and ranks the listed files on
-		// the device. Offer the logical Auto ID so normal Play uses the
-		// configured override and any fallback is decided by the resolver.
-		versions = []frontend.Version{{ID: frontend.KindAutoVersionID, Name: "Auto", Media: frontend.MediaInfo{Estimated: true}}}
+	// Explicit live version picker requests (?live=1) must keep concrete
+	// alternates so viewers can switch away from a broken or unwanted override.
+	isLiveVersions := strings.HasSuffix(r.URL.Path, "/versions") && r.URL.Query().Get("live") == "1"
+	if !isLiveVersions {
+		if overrides, ok := i.host.Editions.(interface {
+			SourceOverrideID(frontend.ResolveRequest) string
+		}); ok &&
+			overrides.SourceOverrideID(frontend.ResolveRequest{Title: &detail.Title, User: scope.Viewer, Client: scope.Caps}) != "" {
+			// Silo sends a file ID even for Auto and ranks the listed files on
+			// the device. Offer the logical Auto ID so normal Play uses the
+			// configured override and any fallback is decided by the resolver.
+			versions = []frontend.Version{{ID: frontend.KindAutoVersionID, Name: "Auto", Media: frontend.MediaInfo{Estimated: true}}}
+		}
 	}
 	// A plugin library item has no catalogue editions and no detail source:
 	// the broker plans it only through a version handle from its own menu.

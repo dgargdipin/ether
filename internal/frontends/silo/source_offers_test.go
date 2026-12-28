@@ -553,3 +553,24 @@ func TestSourceOverrideRoutesSiloAutoThroughResolver(t *testing.T) {
 		t.Fatalf("unexpected override offer: %+v %+v %v", versions, offers, err)
 	}
 }
+
+func TestSourceOverrideKeepsLiveVersionsList(t *testing.T) {
+	key := frontend.MovieKey(1)
+	i := &instance{host: frontend.Host{
+		Editions: overrideEditions{},
+		VersionHandles: testVersionHandles{issue: func(_ frontend.VersionScope, item frontend.RatingKey, release string) (string, error) {
+			if item != key || release != "alternative" {
+				t.Fatalf("offered %s for %s instead of alternative", release, item)
+			}
+			return "alt-handle", nil
+		}},
+		SourceOffers: testSourceOffers{},
+	}}
+	versions, offers, err := i.sourceVersions(httptest.NewRequest("GET", "/api/v2/catalog/items/1/versions?live=1", nil), frontend.VersionScope{}, frontend.ItemDetail{
+		Title:    frontend.Title{Key: key, Type: frontend.TypeMovie},
+		Versions: []frontend.Version{{ID: "alternative", Media: frontend.MediaInfo{Size: 1 << 30}}},
+	})
+	if err != nil || len(versions) != 1 || versions[0].ID != "alternative" || len(offers) != 1 || offers[0].Target.VersionHandle != "alt-handle" {
+		t.Fatalf("unexpected live versions offer: %+v %+v %v", versions, offers, err)
+	}
+}
