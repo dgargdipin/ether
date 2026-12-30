@@ -219,6 +219,34 @@ func (b *Broker) directPlayBindingKey(editionID, representationID string) string
 	return editionID + "\x00" + representationID
 }
 
+func encodeDirectPlayRecordForDB(raw string) string {
+	if strings.IndexByte(raw, 0) < 0 && !strings.HasPrefix(raw, "b64:") {
+		return raw
+	}
+	return "b64:" + base64.RawStdEncoding.EncodeToString([]byte(raw))
+}
+
+func decodeDirectPlayRecordFromDB(stored string) string {
+	if !strings.HasPrefix(stored, "b64:") {
+		return stored
+	}
+	decoded, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(stored, "b64:"))
+	if err != nil {
+		return stored
+	}
+	return string(decoded)
+}
+
+func directPlayRecordMatches(stored, actual string) bool {
+	if stored == actual {
+		return true
+	}
+	// Legacy rows persisted before b64 encoding had NUL (\x00) separators
+	// stripped by store/text_values.go on TEXT write. Callers always also
+	// verify the HMAC-SHA256 edition_id / representation_id over `actual`.
+	return strings.IndexByte(stored, 0) < 0 && strings.ReplaceAll(actual, "\x00", "") == stored
+}
+
 func (b *Broker) storeDirectPlayBinding(ctx context.Context, rec *directPlayBindingRecord) error {
 	if rec == nil {
 		return directPlayErr(frontend.DirectPlayReasonImmutableBinding)
@@ -234,7 +262,8 @@ func (b *Broker) storeDirectPlayBinding(ctx context.Context, rec *directPlayBind
 	}
 	_, err := b.deps.DB.ExecContext(ctx, `INSERT INTO sessions_direct_play_bindings(edition_id,representation_id,item_id,item_wire,selection,release_id,edition_record,representation_record,byte_length,content_encoding,strong_etag,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(edition_id,representation_id) DO UPDATE SET item_id=excluded.item_id,item_wire=excluded.item_wire,selection=excluded.selection,release_id=excluded.release_id,edition_record=excluded.edition_record,representation_record=excluded.representation_record,byte_length=excluded.byte_length,content_encoding=excluded.content_encoding,strong_etag=excluded.strong_etag,expires_at=excluded.expires_at`,
 		rec.EditionID, rec.RepresentationID, int64(rec.Item), rec.ItemID, rec.Selection, rec.ReleaseID,
-		rec.EditionRecord, rec.RepresentationRecord, rec.ByteLength, rec.ContentEncoding, rec.StrongETag,
+		encodeDirectPlayRecordForDB(rec.EditionRecord), encodeDirectPlayRecordForDB(rec.RepresentationRecord),
+		rec.ByteLength, rec.ContentEncoding, rec.StrongETag,
 		rec.expiresAt.UnixMilli())
 	if err != nil && b.deps.Logger != nil {
 		b.deps.Logger.Warn("direct-play binding persist failed", "err", err)
@@ -266,6 +295,8 @@ func (b *Broker) loadDirectPlayBinding(ctx context.Context, editionID, represent
 		return nil, err
 	}
 	rec.Item = core.RatingKey(item)
+	rec.EditionRecord = decodeDirectPlayRecordFromDB(rec.EditionRecord)
+	rec.RepresentationRecord = decodeDirectPlayRecordFromDB(rec.RepresentationRecord)
 	rec.EditionID, rec.RepresentationID = editionID, representationID
 	rec.expiresAt = time.UnixMilli(expires)
 	b.directPlayMu.Lock()
@@ -303,6 +334,8 @@ func (b *Broker) loadDirectPlayEdition(ctx context.Context, editionID string) ([
 			return nil, err
 		}
 		rec.Item = core.RatingKey(item)
+		rec.EditionRecord = decodeDirectPlayRecordFromDB(rec.EditionRecord)
+		rec.RepresentationRecord = decodeDirectPlayRecordFromDB(rec.RepresentationRecord)
 		rec.EditionID = editionID
 		rec.expiresAt = time.UnixMilli(expires)
 		out = append(out, &rec)
@@ -890,14 +923,20 @@ func (b *Broker) IssueDirectPlayGrant(ctx context.Context, req frontend.DirectPl
 	editionID := b.directPlayOpaqueID("ed_", "edition:v1", result.EditionRecord)
 	representationID := b.directPlayOpaqueID("rep_", "representation:v1", result.RepresentationRecord)
 	if existing != nil {
-		if existing.EditionRecord != result.EditionRecord || existing.EditionID != editionID {
+		if !directPlayRecordMatches(existing.EditionRecord, result.EditionRecord) || existing.EditionID != editionID {
 			return frontend.DirectPlayGrant{}, directPlayErr(frontend.DirectPlayReasonEditionChanged)
 		}
-		if existing.RepresentationRecord != result.RepresentationRecord || existing.RepresentationID != representationID {
+		if !directPlayRecordMatches(existing.RepresentationRecord, result.RepresentationRecord) || existing.RepresentationID != representationID {
 			return frontend.DirectPlayGrant{}, directPlayErr(frontend.DirectPlayReasonRepresentationChanged)
 		}
 		if existing.ByteLength != result.ByteLength {
 			return frontend.DirectPlayGrant{}, directPlayErr(frontend.DirectPlayReasonLengthChanged)
+		}
+		// Self-heal legacy NUL-stripped rows once HMAC + record match is proven.
+		if existing.EditionRecord != result.EditionRecord || existing.RepresentationRecord != result.RepresentationRecord {
+			existing.EditionRecord = result.EditionRecord
+			existing.RepresentationRecord = result.RepresentationRecord
+			_ = b.storeDirectPlayBinding(ctx, existing)
 		}
 	} else {
 		// Reuse an already qualified binding for the same immutable
@@ -905,6 +944,14 @@ func (b *Broker) IssueDirectPlayGrant(ctx context.Context, req frontend.DirectPl
 		if prior, err := b.loadDirectPlayBinding(ctx, editionID, representationID); err == nil && prior != nil {
 			if prior.ByteLength != result.ByteLength {
 				return frontend.DirectPlayGrant{}, directPlayErr(frontend.DirectPlayReasonLengthChanged)
+			}
+			if prior.EditionRecord != result.EditionRecord || prior.RepresentationRecord != result.RepresentationRecord {
+				if directPlayRecordMatches(prior.EditionRecord, result.EditionRecord) &&
+					directPlayRecordMatches(prior.RepresentationRecord, result.RepresentationRecord) {
+					prior.EditionRecord = result.EditionRecord
+					prior.RepresentationRecord = result.RepresentationRecord
+					_ = b.storeDirectPlayBinding(ctx, prior)
+				}
 			}
 			existing, locked = prior, true
 		}
@@ -1111,11 +1158,16 @@ func (b *Broker) RenewDirectPlayGrant(ctx context.Context, req frontend.DirectPl
 	}
 	editionID := b.directPlayOpaqueID("ed_", "edition:v1", result.EditionRecord)
 	representationID := b.directPlayOpaqueID("rep_", "representation:v1", result.RepresentationRecord)
-	if result.EditionRecord != binding.EditionRecord || editionID != binding.EditionID {
+	if !directPlayRecordMatches(binding.EditionRecord, result.EditionRecord) || editionID != binding.EditionID {
 		return frontend.DirectPlayGrant{}, directPlayErr(frontend.DirectPlayReasonEditionChanged)
 	}
-	if result.RepresentationRecord != binding.RepresentationRecord || representationID != binding.RepresentationID {
+	if !directPlayRecordMatches(binding.RepresentationRecord, result.RepresentationRecord) || representationID != binding.RepresentationID {
 		return frontend.DirectPlayGrant{}, directPlayErr(frontend.DirectPlayReasonRepresentationChanged)
+	}
+	if binding.EditionRecord != result.EditionRecord || binding.RepresentationRecord != result.RepresentationRecord {
+		binding.EditionRecord = result.EditionRecord
+		binding.RepresentationRecord = result.RepresentationRecord
+		_ = b.storeDirectPlayBinding(ctx, binding)
 	}
 	if result.ByteLength != binding.ByteLength {
 		return frontend.DirectPlayGrant{}, directPlayErr(frontend.DirectPlayReasonLengthChanged)

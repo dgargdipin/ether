@@ -892,6 +892,74 @@ func TestDirectPlayGrantAlternateEdgeRecoversMissingETag(t *testing.T) {
 	}
 }
 
+func TestDirectPlayBindingPreservesNulSeparatorsAcrossDBReload(t *testing.T) {
+	body := []byte(strings.Repeat("mentalist-bytes-", 256))
+	const etag = `"686c4960-b4436939"`
+	const rawRep = "torrent-member-v1\x00provider=torbox\x00kind=torbox\x00infohash=71b213fa35d250d298e1851d98cf4adc5095263f\x00fileid=5\x00path=The.Mentalist.S03E20.mkv\x00size=4096"
+	origin := newGrantTestOrigin(t, standardGrantTailHandler(body, etag))
+	env := newGrantTestEnv(t, origin, func(_ context.Context, _ core.DirectPlaySourceRequest) (core.DirectPlaySourceResult, error) {
+		return core.DirectPlaySourceResult{
+			ReleaseID:            "rel-mentalist",
+			EditionRecord:        `{"item":1,"release":"rel-mentalist"}`,
+			RepresentationRecord: rawRep,
+			ByteLength:           int64(len(body)),
+			ContentEncoding:      "identity",
+			MediaURL:             origin.server.URL + "/dld/mentalist.mkv",
+		}, nil
+	}, nil)
+
+	// 1. Round-trip encoding/decoding preserves NUL separators cleanly.
+	enc := encodeDirectPlayRecordForDB(rawRep)
+	if strings.IndexByte(enc, 0) >= 0 {
+		t.Fatalf("encoded DB record must not contain NUL bytes: %q", enc)
+	}
+	if dec := decodeDirectPlayRecordFromDB(enc); dec != rawRep {
+		t.Fatalf("decoded DB record mismatch: got %q want %q", dec, rawRep)
+	}
+
+	// 2. Issue a grant, then simulate a legacy NUL-stripped DB row in memory/DB
+	// and verify renewal succeeds instead of failing with REPRESENTATION_CHANGED.
+	grant, err := env.broker.IssueDirectPlayGrant(context.Background(), frontend.DirectPlayGrantRequest{
+		Viewer:    env.viewer,
+		Device:    env.device,
+		Protocol:  "silo",
+		Selection: frontend.DirectPlayGrantSelectionAuto,
+		Item:      core.RatingKey(4000059200030020),
+		ItemID:    "0000000000000001000e36085bb2c544",
+	})
+	if err != nil {
+		t.Fatalf("IssueDirectPlayGrant: %v", err)
+	}
+	env.broker.directPlayMu.Lock()
+	if rec := env.broker.directPlayGrants[grant.GrantID]; rec != nil && rec.Binding != nil {
+		rec.Binding.RepresentationRecord = strings.ReplaceAll(rawRep, "\x00", "")
+	}
+	env.broker.directPlayMu.Unlock()
+
+	renewed, err := env.broker.RenewDirectPlayGrant(context.Background(), frontend.DirectPlayRenewRequest{
+		Viewer:        env.viewer,
+		Device:        env.device,
+		Protocol:      "silo",
+		Item:          core.RatingKey(4000059200030020),
+		GrantID:       grant.GrantID,
+		RenewalHandle: grant.RenewalHandle,
+		Pin: frontend.DirectPlayPin{
+			ItemID:           grant.ItemID,
+			EditionID:        grant.EditionID,
+			RepresentationID: grant.RepresentationID,
+			ByteLength:       grant.ByteLength,
+			StrongETag:       grant.StrongETag,
+			ContentEncoding:  grant.ContentEncoding,
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenewDirectPlayGrant failed on legacy NUL-stripped binding: %v", err)
+	}
+	if renewed.RepresentationID != grant.RepresentationID {
+		t.Fatalf("representation_id changed across renew: %q != %q", renewed.RepresentationID, grant.RepresentationID)
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
