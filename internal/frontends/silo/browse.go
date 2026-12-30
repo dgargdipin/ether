@@ -1448,10 +1448,25 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				liveCancel()
 				if cerr == nil && len(choices) > 0 {
 					mapped := make([]frontend.Version, 0, min(len(choices), 96))
+					seenHash := make(map[string]struct{}, len(choices))
 					now := time.Now()
 					for _, ch := range choices {
 						if ch.Availability == frontend.VersionUnavailable || ch.Release.ID == "" {
 							continue
+						}
+						if hash := ch.Release.TorrentInfoHash(); hash != "" {
+							dedupeKey := hash
+							if d.Title.Type != "movie" {
+								fileIdx := -1
+								if ch.Release.Target.FileIndex != nil {
+									fileIdx = *ch.Release.Target.FileIndex
+								}
+								dedupeKey = fmt.Sprintf("%s:%d", hash, fileIdx)
+							}
+							if _, dup := seenHash[dedupeKey]; dup {
+								continue
+							}
+							seenHash[dedupeKey] = struct{}{}
 						}
 						fv := frontend.Version{
 							ID:           ch.Release.ID,
