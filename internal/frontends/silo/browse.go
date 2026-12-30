@@ -1447,8 +1447,10 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				}, true)
 				liveCancel()
 				if cerr == nil && len(choices) > 0 {
-					mapped := make([]frontend.Version, 0, min(len(choices), 96))
+					const maxLiveVersions = 120
+					mapped := make([]frontend.Version, 0, min(len(choices), maxLiveVersions))
 					seenHash := make(map[string]struct{}, len(choices))
+					seenContent := make(map[string]struct{}, len(choices))
 					now := time.Now()
 					for _, ch := range choices {
 						if ch.Availability == frontend.VersionUnavailable || ch.Release.ID == "" {
@@ -1458,7 +1460,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 							dedupeKey := hash
 							if d.Title.Type != "movie" {
 								fileIdx := -1
-								if ch.Release.Target.FileIndex != nil {
+								if ch.Release.Target != nil && ch.Release.Target.FileIndex != nil {
 									fileIdx = *ch.Release.Target.FileIndex
 								}
 								dedupeKey = fmt.Sprintf("%s:%d", hash, fileIdx)
@@ -1468,13 +1470,25 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 							}
 							seenHash[dedupeKey] = struct{}{}
 						}
+						if contentKey := liveReleaseContentKey(ch, d.Title.Type == "movie"); contentKey != "" {
+							if _, dup := seenContent[contentKey]; dup {
+								continue
+							}
+							seenContent[contentKey] = struct{}{}
+						}
+						display := quality.VariantDisplay(ch, d.Title.Type == "movie")
+						if ch.Availability == frontend.VersionFetch && ch.Release.Protocol == frontend.ProtocolTorrent {
+							if display.Label != "" && !strings.Contains(strings.ToLower(display.Label), "uncached") {
+								display.Label += " · Uncached"
+							}
+						}
 						fv := frontend.Version{
 							ID:           ch.Release.ID,
 							ReleaseID:    ch.Release.ID,
 							Name:         quality.VariantLabel(ch),
 							Edition:      ch.Edition,
 							Media:        ch.Info,
-							Display:      quality.VariantDisplay(ch, d.Title.Type == "movie"),
+							Display:      display,
 							DisplayFacts: ch.DisplayFacts,
 							AddedAt:      d.Title.DateAdded(now),
 						}
@@ -1483,7 +1497,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 							fv.PublishedAt = &pub
 						}
 						mapped = append(mapped, fv)
-						if len(mapped) >= 96 {
+						if len(mapped) >= maxLiveVersions {
 							break
 						}
 					}
@@ -2211,4 +2225,43 @@ func (i *instance) browseRoutes() error {
 		}
 	}
 	return nil
+}
+
+// liveReleaseContentKey normalizes a release name + formatted payload size so
+// identical re-uploads under different torrent infohashes collapse to the
+// highest-ranked (cached) copy in the interactive ?live=1 picker.
+func liveReleaseContentKey(ch frontend.ReleaseVariant, movie bool) string {
+	name := strings.TrimSpace(frontend.VersionReleaseName(ch.Release))
+	if name == "" {
+		name = strings.TrimSpace(ch.Release.Name)
+	}
+	if name == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(name))
+	prevSpace := false
+	for _, r := range strings.ToLower(name) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevSpace = false
+		case !prevSpace && b.Len() > 0:
+			b.WriteByte(' ')
+			prevSpace = true
+		}
+	}
+	norm := strings.TrimSpace(b.String())
+	if norm == "" {
+		return ""
+	}
+	sizeLabel := quality.VersionSizeLabel(quality.VersionPayloadSize(ch.Release.Size, ch.Info))
+	if !movie {
+		fileIdx := -1
+		if ch.Release.Target != nil && ch.Release.Target.FileIndex != nil {
+			fileIdx = *ch.Release.Target.FileIndex
+		}
+		return fmt.Sprintf("%s|%s|%d", norm, sizeLabel, fileIdx)
+	}
+	return norm + "|" + sizeLabel
 }

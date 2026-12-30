@@ -82,6 +82,23 @@ func TestInfuseCapturedProfileDirectPlaysDolbyVision5(t *testing.T) {
 	}
 }
 
+func TestSiloWebOSNativePlaybackFloorAppliesHDRAndDolbyVision(t *testing.T) {
+	declared := core.ClientCaps{
+		Protocol:   "silo",
+		Product:    "silo-webos-native",
+		Platform:   "webos",
+		DeviceName: "Silo TV",
+	}
+	got := playbackFloor(declared, nil)
+	if !got.HDR10 || !got.DolbyVision || got.MaxHeight != 2160 {
+		t.Fatalf("silo-webos-native playbackFloor lost HDR/DV: %+v", got)
+	}
+	declared.ExplicitNoHDR = true
+	if got := playbackFloor(declared, nil); got.HDR10 || got.DolbyVision {
+		t.Fatalf("silo-webos-native explicit HDR refusal lost: %+v", got)
+	}
+}
+
 func TestSwiftfinCapturedProfileDoesNotOfferAV1(t *testing.T) {
 	raw, err := os.ReadFile("../../tools/capability-matrix/results/ipad-pro-swiftfin.json")
 	if err != nil {

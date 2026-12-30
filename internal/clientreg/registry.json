@@ -1906,7 +1906,8 @@
             {"field": "platform", "op": "equals", "value": "android"},
             {"field": "platform", "op": "equals", "value": "ios"}
           ]}
-        ]}
+        ]},
+        {"field": "product", "op": "contains", "value": "silo-webos"}
       ]}
     }
   ]

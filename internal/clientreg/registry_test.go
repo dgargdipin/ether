@@ -31,6 +31,9 @@ func TestSiloWebOSProfileAndPolicy(t *testing.T) {
 	if play.ID != "silo-webos" || play.Class != "tv" || !play.HDR10 || !play.DolbyVision || play.MaxHeight != 2160 {
 		t.Fatalf("playback = %+v", play)
 	}
+	if !HasQuirk(id, "native-player-dynamic-range") {
+		t.Fatalf("silo-webos-native missing native-player-dynamic-range quirk")
+	}
 	for _, codec := range []string{"aac", "ac3", "eac3", "truehd", "dts", "dtshd"} {
 		if !slices.Contains(play.Audio, codec) {
 			t.Fatalf("playback audio %v missing %q", play.Audio, codec)
