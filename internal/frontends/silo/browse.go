@@ -1447,7 +1447,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				}, true)
 				liveCancel()
 				if cerr == nil && len(choices) > 0 {
-					mapped := make([]frontend.Version, 0, min(len(choices), 24))
+					mapped := make([]frontend.Version, 0, min(len(choices), 96))
 					now := time.Now()
 					for _, ch := range choices {
 						if ch.Availability == frontend.VersionUnavailable || ch.Release.ID == "" {
@@ -1468,7 +1468,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 							fv.PublishedAt = &pub
 						}
 						mapped = append(mapped, fv)
-						if len(mapped) >= 24 {
+						if len(mapped) >= 96 {
 							break
 						}
 					}
